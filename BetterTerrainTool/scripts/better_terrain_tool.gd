@@ -49,6 +49,73 @@ const RES_OPTIONS = [1, 2, 4, 8, 16, 32, 64]
 const RES_LABELS = ["Godlike", "Epic", "Ultra", "High", "Medium", "Low", "Potato"]
 const DEFAULT_LAYER_COUNT = 4     # layers created on a fresh level (first terrain slots)
 const BRUSH_BUILD_MAX_R = 64      # brushes are built at most this big (mask px) then upscaled
+const BRUSH_QUICK_R = 20          # synchronous fallback at the click: tiny placeholder, GPU upgrades it
+const GS_MAX_SIZE = 8192          # GPU stroke viewports above this fall back to the CPU path (driver limits)
+const MASK_MAX_SIZE = 16384       # Godot's Image / texture size limit: a mask cannot exceed this per axis
+
+
+# Is this mask resolution possible on the current map? (mask side <= 16384
+# texels; beyond that Image.create fails and nothing can be painted)
+func _res_allowed(res: int) -> bool:
+	var wx = _woxels()
+	if wx == Vector2.ZERO:
+		return true
+	return ceil(wx.x / res) <= MASK_MAX_SIZE and ceil(wx.y / res) <= MASK_MAX_SIZE
+
+
+# Smallest allowed value >= res (the requested one when it fits).
+func _res_clamped(res: int) -> int:
+	if _res_allowed(res):
+		return res
+	for r in RES_OPTIONS:
+		if r >= res and _res_allowed(r):
+			return r
+	return RES_OPTIONS[RES_OPTIONS.size() - 1]
+
+
+func _sync_res_options() -> void:
+	if _res_option == null or not is_instance_valid(_res_option):
+		return
+	# Tooltips on popup items are unreliable in DD: the reason goes in the
+	# label itself.
+	for i in range(RES_OPTIONS.size()):
+		var ok = _res_allowed(RES_OPTIONS[i])
+		_res_option.set_item_disabled(i, not ok)
+		_res_option.set_item_text(i, RES_LABELS[i] if ok else RES_LABELS[i] + "  (map too large)")
+	_res_option.hint_tooltip = "Mask resolution of the selected layer. Greyed entries would need a mask larger than %d texels per side, which Godot cannot allocate on a map this size." % MASK_MAX_SIZE
+# Click profiling: prints where the time goes at the start of a stroke and in
+# the first frames after it ("[BTT prof] ..." lines in the Godot log).
+const PROFILE_CLICK = false
+const PROFILE_STROKE_MS = 25      # a frame of the stroke slower than this is logged with its breakdown
+var _sp := {}                     # stroke-frame profile buckets (ms)
+
+
+func _sp_add(k: String, t0: int) -> int:
+	var now = OS.get_ticks_usec()
+	_sp[k] = _sp.get(k, 0.0) + (now - t0) / 1000.0
+	return now
+var _prof_t0 := 0
+var _prof_marks := []
+var _prof_frames := 0
+
+
+func _prof_start() -> void:
+	_prof_t0 = OS.get_ticks_usec()
+	_prof_marks = []
+
+
+func _prof_mark(label: String) -> void:
+	if not PROFILE_CLICK:
+		return
+	var now = OS.get_ticks_usec()
+	_prof_marks.append("%s=%dms" % [label, int((now - _prof_t0) / 1000)])
+	_prof_t0 = now
+
+
+func _prof_flush(head: String) -> void:
+	if PROFILE_CLICK and not _prof_marks.empty():
+		print("[BTT prof] ", head, " ", PoolStringArray(_prof_marks).join(" "))
+	_prof_marks = []
 const DEFAULT_RES = 4
 const PERSIST_DELAY = 1.5         # seconds of inactivity before re-encoding changed masks
 
@@ -163,6 +230,8 @@ var _frame_counter := 0
 var _persist_timer := -1.0        # <0: nothing pending
 var _encode_thread: Thread = null
 var _encode_pending := false
+var _encode_jobs_running := []   # jobs handed to the worker thread (results land in [2])
+var _save_hooked := false
 var _brush_paths := []        # library: PNG paths (mod brushes/ + user://)
 var _brush_idx := 0
 var _brush_src: Image = null  # selected brush PNG (grayscale weights)
@@ -446,6 +515,9 @@ func shutdown() -> void:
 	if _encode_thread != null:
 		_encode_thread.wait_to_finish()
 		_encode_thread = null
+		_encode_apply(_encode_jobs_running)
+		_encode_jobs_running = []
+		_persist()
 	for lid in _levels.keys():
 		var e = _levels[lid]
 		var n = e.get("node")
@@ -466,6 +538,17 @@ func shutdown() -> void:
 
 
 func tick(_delta: float) -> void:
+	if PROFILE_CLICK and _prof_frames > 0:
+		var t0 = OS.get_ticks_usec()
+		_tick_impl(_delta)
+		var ms = int((OS.get_ticks_usec() - t0) / 1000)
+		_prof_frames -= 1
+		print("[BTT prof] tick after click: %dms (frame -%d)" % [ms, _prof_frames])
+		return
+	_tick_impl(_delta)
+
+
+func _tick_impl(_delta: float) -> void:
 	if _shutdown or _g == null:
 		return
 	_clip_tick += 1
@@ -545,15 +628,28 @@ func tick(_delta: float) -> void:
 				dui.set("IsActionInverted", _shape_neg)
 				var dpl = dui.get("Polyline")
 				isDrawing = dpl != null and dpl.size() > 0
+	var sp_t = OS.get_ticks_usec()
+	var sp_frame0 = sp_t
 	_gs_tick()
+	sp_t = _sp_add("gs_tick", sp_t)
 	if _painting:
 		_paint_step()
+		sp_t = _sp_add("paint_step_total", sp_t)
 	else:
 		_tick_prebuild()
 	_update_preview()
 	_update_square_preview()
 	_update_bucket_cursor()
 	_tick_scroll_to_selected()
+	sp_t = _sp_add("previews", sp_t)
+	if PROFILE_CLICK and _painting:
+		var fms = (OS.get_ticks_usec() - sp_frame0) / 1000.0
+		if fms > PROFILE_STROKE_MS:
+			var parts := []
+			for k in _sp.keys():
+				parts.append("%s=%dms" % [k, int(_sp[k])])
+			print("[BTT prof] stroke frame %dms: %s" % [int(fms), PoolStringArray(parts).join(" ")])
+	_sp = {}
 	_tick_plain_settle(_delta)
 	_sync_header_pad()
 	_clamp_layer_list_height()
@@ -692,7 +788,11 @@ func on_content_input(event) -> void:
 					_bucket_click(event.alt)
 				elif not _painting:
 					_erasing = event.alt   # Alt + left click = erase
+					_prof_start()
 					_stroke_begin()
+					_prof_mark("stroke_begin_total")
+					_prof_flush("click")
+					_prof_frames = 3
 			elif _painting:
 				_stroke_end()
 		elif (event.button_index == BUTTON_WHEEL_UP or event.button_index == BUTTON_WHEEL_DOWN) and event.pressed:
@@ -1183,6 +1283,9 @@ func _guard_text_inputs_in(root: Node) -> void:
 func _on_raw_input(event) -> void:
 	if _shutdown:
 		return
+	# Ctrl+S / Ctrl+Shift+S: flush the masks before Dungeondraft saves.
+	if event is InputEventKey and event.pressed and not event.echo and event.control and event.scancode == KEY_S:
+		_flush_persist()
 	# Every keyboard shortcut below is ignored while typing in a text box.
 	if event is InputEventKey and _typing():
 		return
@@ -1512,6 +1615,12 @@ func _find_layer(level_id: int, uid: int):
 
 func _new_layer(entry: Dictionary, name: String, tex_path: String, z: int, opacity: float, visible: bool, res: int, mask = null) -> Dictionary:
 	var wx = _woxels()
+	if not _res_allowed(res):
+		var cres = _res_clamped(res)
+		print("[BetterTerrain] mask resolution %d not possible on this map (max %d texels per side): using %d for layer \"%s\"" % [res, MASK_MAX_SIZE, cres, name])
+		if mask is Image and mask.get_width() > 0:
+			mask = null   # a stored mask of the impossible size cannot exist anyway
+		res = cres
 	var w = max(1, int(ceil(wx.x / res)))
 	var h = max(1, int(ceil(wx.y / res)))
 	var img: Image
@@ -2098,10 +2207,13 @@ func _upload_mask_rect(layer: Dictionary, r: Rect2) -> void:
 	r = r.clip(full)
 	if r.size.x <= 0 or r.size.y <= 0:
 		return
+	var sp_up = OS.get_ticks_usec()
 	VisualServer.texture_set_data_partial(layer["mask_tex"].get_rid(), img,
 		int(r.position.x), int(r.position.y), int(r.size.x), int(r.size.y),
 		int(r.position.x), int(r.position.y), 0, 0)
+	sp_up = _sp_add("vs_partial", sp_up)
 	_mark_blur_dirty(layer, r)
+	_sp_add("blur_region", sp_up)
 
 
 # ── Colour-settings module host contract ─────────────────────────────────────
@@ -2125,6 +2237,10 @@ func _grad_of(t: Dictionary) -> Dictionary:
 	if not (gd is Dictionary):
 		gd = {}
 		t["grad"] = gd
+	# Runtime keys that survived a save (older versions) are garbage: drop them.
+	for k in gd.keys():
+		if str(k).begins_with("_") and not (gd[k] is ImageTexture):
+			gd.erase(k)
 	for k in GRAD_DEFAULTS.keys():
 		if not gd.has(k):
 			gd[k] = _cv(GRAD_DEFAULTS[k])
@@ -2213,7 +2329,7 @@ func _push_grad(mat: ShaderMaterial, pre: String, gd) -> void:
 		mat.set_shader_param(pre + "grad_on", 0.0)
 		return
 	var lut = gd.get("_lut")
-	if lut == null:
+	if not (lut is ImageTexture):
 		lut = _grad_lut(gd)
 	mat.set_shader_param(pre + "grad_on", 1.0)
 	mat.set_shader_param(pre + "grad_tex", lut)
@@ -2795,13 +2911,19 @@ func _pick_brush(res: int) -> void:
 	var idx = 0
 	if _brush_random_rot or _brush_random_ratio:
 		idx = randi() % ROT_VARIANTS
-	while variants.size() <= idx:
+	# Never build several variants synchronously (that was the hitch at the
+	# first stamp after any brush-setting change: up to 8 CPU builds at once).
+	# At most ONE quick placeholder here; the prebuild pass fills the rest on
+	# the GPU over the next frames.
+	if variants.empty():
 		var rot = randf() * TAU if _brush_random_rot else deg2rad(_brush_rot_fixed)
-		variants.append(_build_brush(res, rot, _rand_ratio()))
+		variants.append(_build_brush(res, rot, _rand_ratio(), BRUSH_QUICK_R))
+	if idx >= variants.size():
+		idx = randi() % variants.size()
 	var v = variants[idx]
 	if v.size() < 6 or int(v[5]) != res:
 		# Built for another mask resolution (quality changed mid-way): rebuild.
-		v = _build_brush(res, float(v[2]), float(v[4]) if v.size() > 4 else _rand_ratio())
+		v = _build_brush(res, float(v[2]), float(v[4]) if v.size() > 4 else _rand_ratio(), BRUSH_QUICK_R)
 		variants[idx] = v
 	_brush_img = v[0]
 	_brush_erase_img = v[1]
@@ -3158,10 +3280,10 @@ func _iso_t(a: float, b: float, iso: float) -> float:
 # Build the brush images for the given layer resolution and rotation:
 #   weight = brush PNG (rotated, nearest sample) * radial/hardness falloff.
 # Returns [paint Image, erase Image, rotation].
-func _build_brush(res: int, rot: float, ratio := 1.0) -> Array:
+func _build_brush(res: int, rot: float, ratio := 1.0, max_r := BRUSH_BUILD_MAX_R) -> Array:
 	var full_r = max(1.0, _brush_size / float(res))
 	# Big brushes at fine resolution: build small, then upscale in C++.
-	var r = min(full_r, float(BRUSH_BUILD_MAX_R))
+	var r = min(full_r, float(max_r))
 	# Ratios > 1 stretch the ellipse beyond the base radius: enlarge the square.
 	# Even size + pixel-centre sampling: the painted span is exactly 2r px
 	# (a 256 px square brush covers one 256 px cell, no missing/extra pixel).
@@ -3375,6 +3497,13 @@ func _brush_gpu_start(key: String, idx: int, res: int, rot: float, ratio: float)
 
 # Read the finished build back and install it in the variant cache.
 func _brush_gpu_finish() -> void:
+	var t0 = OS.get_ticks_usec()
+	_brush_gpu_finish_impl()
+	if PROFILE_CLICK and _prof_frames > 0:
+		print("[BTT prof]   brush_gpu_finish: %dms" % int((OS.get_ticks_usec() - t0) / 1000))
+
+
+func _brush_gpu_finish_impl() -> void:
 	var job = _bvp_job
 	_bvp_job = null
 	if job == null or _bvp.empty():
@@ -3452,11 +3581,20 @@ func _gs_ensure(w: int, h: int) -> bool:
 		cr.material = _gs_cmat
 		_gs_cvp.add_child(cr)
 		_g.Editor.add_child(_gs_cvp)
+	# Render targets are capped by the engine / driver (16384 in Godot, less
+	# on some GPUs). A Godlike mask on a large map exceeds that: the resize
+	# was refused, the stamps were dropped by the size guard, and the
+	# readback then replaced the mask by the OLD, smaller viewport's
+	# content -- a full-res layer silently turned into a low-res one.
+	if w > GS_MAX_SIZE or h > GS_MAX_SIZE:
+		return false
 	if _gs_vp.size != Vector2(w, h):
 		_gs_vp.size = Vector2(w, h)
 	if _gs_cvp.size != Vector2(w, h):
 		_gs_cvp.size = Vector2(w, h)
 		_gs_cvp.get_node("rect").rect_size = Vector2(w, h)
+	if _gs_vp.size != Vector2(w, h) or _gs_cvp.size != Vector2(w, h):
+		return false   # refused by the engine: CPU path instead
 	return true
 
 
@@ -3584,15 +3722,25 @@ func _gs_finalize() -> void:
 	if layer == null or _gs_cvp == null:
 		return
 	var img: Image = _gs_cvp.get_texture().get_data()
+	var cur: Image = layer["mask"]
+	if img != null and (img.get_width() != cur.get_width() or img.get_height() != cur.get_height()):
+		# Never install a readback of another size over the mask.
+		printerr("[BetterTerrain] GPU stroke readback %dx%d does not match the mask %dx%d: stroke discarded" % [img.get_width(), img.get_height(), cur.get_width(), cur.get_height()])
+		img = null
 	if img != null:
 		img.convert(Image.FORMAT_RGBA8)
+		var old: Image = layer["mask"]   # untouched during a GPU stroke
 		layer["mask"] = img
 		_upload_mask(layer)
-		if _stroke_before != null:
-			_record(layer, _stroke_before, img.duplicate())
+		if _stroke_bbox != null:
+			var rect = _stroke_bbox.clip(Rect2(0, 0, img.get_width(), img.get_height()))
+			if rect.size.x > 0 and rect.size.y > 0:
+				_record_cropped(layer, old.get_rect(rect), img.get_rect(rect), rect)
 		layer["dirty"] = true
 		_schedule_persist()
 	_stroke_before = null
+	_stroke_bbox = null
+	_stroke_blocks = {}
 	layer["mat"].set_shader_param("stroke_on", 0.0)
 
 
@@ -3617,7 +3765,18 @@ func _stroke_begin() -> void:
 	else:
 		_stroke_group_guid = -1
 		_stroke_layer_uid = layer["uid"]
-	_stroke_before = layer["mask"].duplicate()
+	# Undo snapshot (a plain C++ copy); the record only keeps the stroke's
+	# bounding box, so the history no longer grows by two full masks per
+	# stroke.
+	# NO copy of the mask here. Image.duplicate() is copy-on-write in Godot:
+	# it costs nothing at the click but the FIRST STAMP then paid a full copy
+	# of the mask (hundreds of MB on a big map = the freeze). The undo
+	# "before" is now assembled from 256x256 blocks copied just before each
+	# stamp touches them (CPU path), or taken from the untouched mask at the
+	# readback (GPU path); the record only keeps the stroke's bounding box.
+	_stroke_before = null
+	_stroke_bbox = null
+	_stroke_blocks = {}
 	_stroke_accum = null
 	if _stroke_group_guid < 0 and _gs_uses_gpu() and _gs_begin(layer):
 		pass
@@ -3635,7 +3794,9 @@ func _stroke_begin() -> void:
 		_last_paint_pos = _last_paint_world / float(lres)
 	_frame_counter = 0
 	_stroke_first_stamp = true
+	_prof_mark("gs_or_accum")
 	_paint_step()
+	_prof_mark("first_paint_step")
 
 
 func _stroke_end() -> void:
@@ -3653,11 +3814,15 @@ func _stroke_end() -> void:
 		_last_paint_world = _last_paint_pos * float(layer["res"])
 	if _gs_active:
 		_gs_end()   # record / persist happen in _gs_finalize after readback
-	elif layer != null and _stroke_before != null:
-		_record(layer, _stroke_before, layer["mask"].duplicate())
+	elif layer != null and _stroke_bbox != null:
+		var rect = _stroke_bbox.clip(Rect2(0, 0, layer["mask"].get_width(), layer["mask"].get_height()))
+		if rect.size.x > 0 and rect.size.y > 0:
+			_record_cropped(layer, _stroke_before_rect(layer, rect), layer["mask"].get_rect(rect), rect)
 		layer["dirty"] = true
 		_schedule_persist()
-		_stroke_before = null
+	_stroke_before = null
+	_stroke_bbox = null
+	_stroke_blocks = {}
 	_stroke_accum = null
 
 
@@ -3700,13 +3865,21 @@ func _paint_step() -> void:
 			and abs(float(_first_variant[4]) - _preview_ratio) < 0.0001:
 			v = _first_variant
 		else:
-			v = _build_brush(res, _preview_rot, _preview_ratio)
+			# The GPU copy of the previewed rotation is not ready (click right
+			# after the previous stroke): a quick placeholder instead of a
+			# full CPU build.
+			v = _build_brush(res, _preview_rot, _preview_ratio, BRUSH_QUICK_R)
 		_brush_img = v[0]
 		_brush_erase_img = v[1]
+		_prof_mark("first_variant")
 		_brush_rot = v[2]
-		_stroke_first_stamp = false
 	else:
 		_pick_brush(res)
+		if _stroke_first_stamp:
+			_prof_mark("pick_brush")
+	var prof_first = _stroke_first_stamp
+	_stroke_first_stamp = false
+	var sp_ps = OS.get_ticks_usec()
 	var img: Image = layer["mask"]
 	# Brush centre in mask px (float, so spacing is measured precisely).
 	var cur = mp / float(res)
@@ -3745,6 +3918,7 @@ func _paint_step() -> void:
 			first = false
 		else:
 			dirty = dirty.merge(sr)
+		_stroke_touch(layer, sr)
 		if _gs_active:
 			_gs_stamp(at)
 		elif _stroke_mode == MODE_NON_ADDITIVE:
@@ -3756,8 +3930,15 @@ func _paint_step() -> void:
 			img.blend_rect(b, Rect2(0, 0, b.get_width(), b.get_height()), at)
 		_pick_brush(res)   # new random rotation for the next stamp
 	_last_paint_pos = cur
+	if prof_first:
+		_prof_mark("stamps")
+	_sp_add("stamps", sp_ps)
 	if not _gs_active:
+		var sp_u = OS.get_ticks_usec()
 		_upload_mask_rect(layer, dirty)
+		_sp_add("upload+blur", sp_u)
+		if prof_first:
+			_prof_mark("upload_rect")
 
 
 # Non-additive stamp: per pixel, the stroke's accumulated weight is the MAX of
@@ -3793,7 +3974,7 @@ func _stamp_non_additive(img: Image, at: Vector2) -> void:
 	var cur = img.get_rect(r)
 	var cd = cur.get_data()
 	var ad = _stroke_accum.get_rect(r).get_data()
-	var bfd = _stroke_before.get_rect(r).get_data()
+	var bfd = _stroke_before_of(img, r).get_data()
 	var changed = false
 	for y in range(h):
 		var brow = (int(off.y) + y) * bw + int(off.x)
@@ -4535,6 +4716,10 @@ func _fill_layer(value: float) -> void:
 # ── Undo ──────────────────────────────────────────────────────────────────────
 
 func _record(layer: Dictionary, before: Image, after: Image) -> void:
+	# get_rect(full) is an immediate real copy (duplicate() would stay
+	# copy-on-write-shared with the live mask, and the next stamp would pay
+	# the whole copy).
+	after = after.get_rect(Rect2(0, 0, after.get_width(), after.get_height()))
 	if layer.get("grp"):
 		_record_op({"type": "gmask", "level_id": _cur_level_id, "guid": int(layer["uid"]),
 			"before": before, "after": after})
@@ -4671,9 +4856,20 @@ func apply_layer_op(op: Dictionary, is_undo: bool) -> void:
 			_grp_runtime(g3)
 			var src = op["before"] if is_undo else op["after"]
 			if src is Image:
-				g3["mask"].copy_from(src)
-				_upload_mask(g3)
+				if op.get("rect") is Rect2:
+					var rr: Rect2 = op["rect"]
+					g3["mask"].blit_rect(src, Rect2(0, 0, src.get_width(), src.get_height()), rr.position)
+					_upload_mask_rect(g3, rr)
+				else:
+					g3["mask"].copy_from(src)
+					_upload_mask(g3)
 				g3["dirty"] = true
+	elif t == "res":
+		var lr = _find_layer(level_id, int(op["uid"]))
+		if lr != null:
+			_apply_res(lr, int(op["before_res"] if is_undo else op["after_res"]), op["before_mask"] if is_undo else op["after_mask"])
+			_refresh_layer_list()
+			_sync_props()
 	elif t == "gclip":
 		var gc = _group_in_level(level_id, int(op["guid"]))
 		var entry_gc = _levels.get(level_id)
@@ -4704,11 +4900,113 @@ func apply_layer_op(op: Dictionary, is_undo: bool) -> void:
 
 
 # Called by the undo record.
+const STROKE_BLOCK = 256
+var _stroke_bbox = null      # Rect2 (mask texels) covered by the current stroke, or null
+var _stroke_blocks := {}     # "bx,by" -> Image: copy of that 256x256 block before the stroke (CPU path)
+
+
+# Called before a stamp writes `r`: grow the stroke's bounding box and, on
+# the CPU path, keep a copy of every 256x256 block under `r` that has not
+# been saved yet (small get_rect copies, never a full-mask allocation).
+func _stroke_touch(layer: Dictionary, r: Rect2) -> void:
+	var img: Image = layer["mask"]
+	var full = Rect2(0, 0, img.get_width(), img.get_height())
+	r = r.clip(full)
+	if r.size.x <= 0 or r.size.y <= 0:
+		return
+	_stroke_bbox = r if _stroke_bbox == null else _stroke_bbox.merge(r)
+	if _gs_active:
+		return   # the mask is not modified until the readback
+	var bx0 = int(floor(r.position.x / STROKE_BLOCK))
+	var by0 = int(floor(r.position.y / STROKE_BLOCK))
+	var bx1 = int(floor((r.end.x - 1) / STROKE_BLOCK))
+	var by1 = int(floor((r.end.y - 1) / STROKE_BLOCK))
+	for by in range(by0, by1 + 1):
+		for bx in range(bx0, bx1 + 1):
+			var key = str(bx) + "," + str(by)
+			if _stroke_blocks.has(key):
+				continue
+			var br = Rect2(bx * STROKE_BLOCK, by * STROKE_BLOCK, STROKE_BLOCK, STROKE_BLOCK).clip(full)
+			_stroke_blocks[key] = img.get_rect(br)
+
+
+# The "before" image of `rect`: the current mask (unchanged outside the
+# stamped blocks) with the saved blocks pasted back over it.
+func _stroke_before_rect(layer: Dictionary, rect: Rect2) -> Image:
+	return _stroke_before_of(layer["mask"], rect)
+
+
+func _stroke_before_of(img: Image, rect: Rect2) -> Image:
+	var full = Rect2(0, 0, img.get_width(), img.get_height())
+	var out = img.get_rect(rect)
+	for key in _stroke_blocks.keys():
+		var parts = str(key).split(",")
+		var bpos = Vector2(int(parts[0]) * STROKE_BLOCK, int(parts[1]) * STROKE_BLOCK)
+		var br = Rect2(bpos, Vector2(STROKE_BLOCK, STROKE_BLOCK)).clip(full).clip(rect)
+		if br.size.x <= 0 or br.size.y <= 0:
+			continue
+		out.blit_rect(_stroke_blocks[key], Rect2(br.position - bpos, br.size), br.position - rect.position)
+	return out
+
+
+# Undo record limited to `rect`: before / after are already cropped to it.
+func _record_cropped(layer: Dictionary, before: Image, after: Image, rect: Rect2) -> void:
+	if layer.get("grp"):
+		_record_op({"type": "gmask", "level_id": _cur_level_id, "guid": int(layer["uid"]),
+			"before": before, "after": after, "rect": rect})
+		return
+	if _record_script == null:
+		return
+	var hist = _g.Editor.get("History")
+	if hist == null or not hist.has_method("CreateCustomRecord"):
+		return
+	var rec = _record_script.new()
+	if not ("rect" in rec):
+		# Old record script (no `rect`): fall back to full-mask snapshots
+		# rather than restoring a crop over the whole mask.
+		var m: Image = layer["mask"]
+		var full = Rect2(0, 0, m.get_width(), m.get_height())
+		var fb = m.get_rect(full)
+		fb.blit_rect(before, Rect2(0, 0, before.get_width(), before.get_height()), rect.position)
+		rec.driver = self
+		rec.level_id = _cur_level_id
+		rec.layer_uid = layer["uid"]
+		rec.before = fb
+		rec.after = m.get_rect(full)
+		hist.CreateCustomRecord(rec)
+		return
+	rec.driver = self
+	rec.level_id = _cur_level_id
+	rec.layer_uid = layer["uid"]
+	rec.before = before
+	rec.after = after
+	rec.rect = rect
+	hist.CreateCustomRecord(rec)
+
+
+func restore_mask_rect(level_id: int, uid: int, img: Image, rect: Rect2) -> void:
+	var layer = _find_layer(level_id, uid)
+	if layer == null:
+		return
+	var m: Image = layer["mask"]
+	m.blit_rect(img, Rect2(0, 0, img.get_width(), img.get_height()), rect.position)
+	_upload_mask_rect(layer, rect)
+	layer["dirty"] = true
+	_schedule_persist()
+
+
 func restore_mask(level_id: int, uid: int, img: Image) -> void:
 	var layer = _find_layer(level_id, uid)
 	if layer == null:
 		return
-	layer["mask"].copy_from(img)
+	var m: Image = layer["mask"]
+	if img.get_width() != m.get_width() or img.get_height() != m.get_height():
+		# A cropped stroke record reaching the full-mask restore (old
+		# better_terrain_tool_record.gd without `rect`): never let copy_from
+		# replace the mask by a small image.
+		printerr("[BetterTerrain] undo: snapshot size %dx%d does not match the mask %dx%d - update better_terrain_tool_record.gd" % [img.get_width(), img.get_height(), m.get_width(), m.get_height()])
+		return
+	m.copy_from(img)
 	_upload_mask(layer)
 	layer["dirty"] = true
 	_schedule_persist()
@@ -4875,9 +5173,44 @@ func _clone_level_data(src: Dictionary, dst: Dictionary) -> void:
 	_schedule_persist()
 
 
+# Save button and menu: flush before DD's own handlers run. button_down
+# fires before pressed; the popup's gui_input signal fires before the item
+# is activated.
+func _hook_save() -> void:
+	if _save_hooked or _g == null or _g.Editor == null:
+		return
+	var root = _g.Editor.get_tree().root if _g.Editor.is_inside_tree() else null
+	if root == null:
+		return
+	var btn = root.get_node_or_null("Master/Editor/VPartition/MenuBar/MenuAlign/SaveButton")
+	var menu = root.get_node_or_null("Master/Editor/VPartition/MenuBar/MenuAlign/MenuButton")
+	if btn == null and menu == null:
+		return
+	if btn != null and btn.has_signal("button_down"):
+		btn.connect("button_down", self, "_flush_persist")
+	if menu != null and menu.has_method("get_popup"):
+		var pop = menu.get_popup()
+		if pop != null:
+			pop.connect("gui_input", self, "_on_menu_popup_input", [pop])
+	_save_hooked = true
+
+
+func _on_menu_popup_input(event, pop) -> void:
+	var activate = (event is InputEventMouseButton and event.button_index == BUTTON_LEFT and not event.pressed) \
+		or (event is InputEventKey and event.pressed and (event.scancode == KEY_ENTER or event.scancode == KEY_KP_ENTER))
+	if not activate:
+		return
+	var idx = pop.get_current_index() if pop.has_method("get_current_index") else -1
+	if idx < 0 or idx >= pop.get_item_count():
+		return
+	if pop.get_item_text(idx).to_lower().begins_with("save"):
+		_flush_persist()
+
+
 func _check_map_resize() -> void:
 	_hook_resize_dialog()
 	_hook_newlevel_dialog()
+	_hook_save()
 	var wx = _woxels()
 	if wx == Vector2.ZERO:
 		return
@@ -4941,6 +5274,8 @@ func _tick_persist(delta: float) -> void:
 	if _encode_thread != null and not _encode_thread.is_alive():
 		_encode_thread.wait_to_finish()
 		_encode_thread = null
+		_encode_apply(_encode_jobs_running)
+		_encode_jobs_running = []
 		_persist()
 		if _encode_pending:
 			_encode_pending = false
@@ -4950,33 +5285,93 @@ func _tick_persist(delta: float) -> void:
 	_persist_timer -= delta
 	if _persist_timer > 0.0:
 		return
+	# Never start an encode while the user is drawing: the worker's copy of
+	# the mask shares its buffer for an instant, and a stamp landing in that
+	# window pays a full copy-on-write of the mask (the mid-stroke freeze).
+	if _painting or _move_dragging or _shape_dragging:
+		_persist_timer = 0.25   # retry shortly after the stroke ends
+		return
 	_persist_timer = -1.0
 	if _encode_thread != null:
 		_encode_pending = true   # a job is running: redo once it is done
 		return
+	var jobs = _encode_jobs()
+	if jobs.empty():
+		return
+	_encode_thread = Thread.new()
+	_encode_jobs_running = jobs
+	if _encode_thread.start(self, "_encode_job", jobs) != OK:
+		_encode_thread = null
+		_encode_jobs_running = []
+		_encode_apply(jobs)
+		_persist()
+
+
+# Dirty masks to encode, each with a private copy for the worker thread.
+func _encode_jobs() -> Array:
 	var jobs := []
 	for lid in _levels.keys():
 		for layer in _levels[lid]["layers"]:
 			if layer["dirty"] or layer["b64"] == "":
-				jobs.append([layer, layer["mask"].duplicate()])
+				jobs.append([layer, layer["mask"], ""])
 				layer["dirty"] = false
 		for g in _levels[lid].get("groups", []):
 			if g.get("mask") is Image and (bool(g.get("dirty", false)) or str(g.get("b64", "")) == ""):
-				jobs.append([g, g["mask"].duplicate()])
+				jobs.append([g, g["mask"], ""])
 				g["dirty"] = false
-	if jobs.empty():
-		return
-	_encode_thread = Thread.new()
-	if _encode_thread.start(self, "_encode_job", jobs) != OK:
-		_encode_thread = null
-		for j in jobs:
-			j[0]["b64"] = _encode_mask(j[1])
-		_persist()
+	return jobs
 
 
+# Image.duplicate() is copy-on-write: the copy is only made by the first
+# write, on whichever thread does it. A duplicate handed to the encode worker
+# stayed SHARED with the live mask for the whole encoding, so the next stamp
+# on the main thread paid a full copy of the mask (hundreds of MB on a big
+# map: the freeze at the click). The worker now duplicates AND converts at
+# once, so the copy happens on the worker thread and the live mask is
+# unshared again within milliseconds.
+func _encode_mask_live(img: Image) -> String:
+	# get_rect(full) copies the bytes immediately without ever sharing the
+	# live mask's buffer (duplicate() would, until its first write).
+	var l8 = img.get_rect(Rect2(0, 0, img.get_width(), img.get_height()))
+	l8.convert(Image.FORMAT_L8)
+	return _encode_l8(l8)
+
+
+# Worker: writes its result into the job array only (never into a layer
+# dictionary the main thread is using at the same time).
 func _encode_job(jobs: Array) -> void:
 	for j in jobs:
-		j[0]["b64"] = _encode_mask(j[1])
+		j[2] = _encode_mask_live(j[1])
+
+
+func _encode_apply(jobs: Array) -> void:
+	for j in jobs:
+		if str(j[2]) != "":
+			j[0]["b64"] = j[2]
+
+
+# Bring the embed fully up to date RIGHT NOW (before Dungeondraft writes the
+# map): finish a running encode, then encode whatever is still dirty on the
+# main thread. Without this, a save issued during the debounce or while the
+# worker was busy wrote the PREVIOUS masks, and strokes painted in between
+# vanished on reload.
+func _flush_persist() -> void:
+	if _encode_thread != null:
+		_encode_thread.wait_to_finish()
+		_encode_thread = null
+		_encode_apply(_encode_jobs_running)
+		_encode_jobs_running = []
+	_encode_pending = false
+	_persist_timer = -1.0
+	var jobs = _encode_jobs()
+	if not jobs.empty():
+		_encode_apply_now(jobs)
+	_persist()
+
+
+func _encode_apply_now(jobs: Array) -> void:
+	for j in jobs:
+		j[0]["b64"] = _encode_mask_live(j[1])
 
 
 func _persist() -> void:
@@ -5051,6 +5446,11 @@ func _encode_mask(img: Image) -> String:
 	# at ~60% of the RGBA size. The loader converts back to RGBA8.
 	var l8 = img.duplicate()
 	l8.convert(Image.FORMAT_L8)
+	return _encode_l8(l8)
+
+
+func _encode_l8(l8: Image) -> String:
+	var img = l8
 	if l8.has_method("save_png_to_buffer"):
 		return Marshalls.raw_to_base64(l8.save_png_to_buffer())
 	img = l8
@@ -5152,7 +5552,10 @@ func _load_level_from_embed(lid: int, entry: Dictionary) -> void:
 		layer["clip_obj"] = d.get("clip_obj")
 		layer["gen"] = d.get("gen") if d.get("gen") is Dictionary else null
 		if d.get("grad") is Dictionary:
-			layer["grad"] = d["grad"]
+			# A private copy: the embed's own dictionary must never receive
+			# runtime keys (the LUT texture ended up serialised as
+			# "[ImageTexture:...]" and came back as a broken white gradient).
+			layer["grad"] = d["grad"].duplicate(true)
 			_grad_of(layer)
 		_light_update(entry, layer)
 		_clip_update(entry, layer)
@@ -9148,6 +9551,7 @@ func _sync_props() -> void:
 		var cbrow = _cs._color_blend_option.get_parent()
 		if cbrow is Control:
 			cbrow.visible = lay_only
+	_sync_res_options()
 	_res_option.selected = max(0, RES_OPTIONS.find(int(layer["res"])))
 	_ui_syncing = false
 
@@ -9421,15 +9825,46 @@ func _on_res_changed(idx: int) -> void:
 	var res = RES_OPTIONS[idx]
 	if res == int(layer["res"]):
 		return
+	if not _res_allowed(res):
+		_ui_syncing = true
+		_res_option.selected = max(0, RES_OPTIONS.find(int(layer["res"])))
+		_ui_syncing = false
+		return
+	var img: Image = layer["mask"]
+	var before_res = int(layer["res"])
+	var before_mask = img.get_rect(Rect2(0, 0, img.get_width(), img.get_height()))   # real copy
+	_apply_res(layer, res, null)
+	var after_mask: Image = layer["mask"]
+	# Undoable: a quality change resizes the mask, and every stroke record
+	# before it holds snapshots at the OLD texel size. Without this op in the
+	# history, undoing past the change restored old-size masks into the
+	# layer (silently displayed stretched = "lost quality").
+	_record_op({"type": "res", "level_id": _cur_level_id, "uid": int(layer["uid"]),
+		"before_res": before_res, "after_res": res,
+		"before_mask": before_mask, "after_mask": after_mask.get_rect(Rect2(0, 0, after_mask.get_width(), after_mask.get_height()))})
+	_sync_props()
+
+
+# Set a layer's mask resolution. `mask` = the mask to install (already at
+# that resolution), or null to resample the current one.
+func _apply_res(layer: Dictionary, res: int, mask) -> void:
 	var wx = _woxels()
 	var w = max(1, int(ceil(wx.x / res)))
 	var h = max(1, int(ceil(wx.y / res)))
-	var img: Image = layer["mask"]
-	img.resize(w, h, Image.INTERPOLATE_BILINEAR)
+	var img: Image
+	if mask is Image:
+		img = mask.get_rect(Rect2(0, 0, mask.get_width(), mask.get_height()))
+		if img.get_width() != w or img.get_height() != h:
+			img.resize(w, h, Image.INTERPOLATE_BILINEAR)
+	else:
+		img = layer["mask"]
+		img.resize(w, h, Image.INTERPOLATE_BILINEAR)
+	layer["mask"] = img
 	layer["res"] = res
 	layer["mask_tex"].create_from_image(img, Texture.FLAG_FILTER)
 	layer["mat"].set_shader_param("mask", layer["mask_tex"])
 	_apply_color_params(layer, layer["mat"])
+	_mark_blur_dirty(layer)
 	layer["dirty"] = true
 	_schedule_persist()
 
@@ -9581,6 +10016,10 @@ func _on_rp_tab_toggled(pressed: bool, idx: int) -> void:
 # Screens / scaling setups vary too much to guess a good grid size: it is a
 # user setting ("Library icon size" in the Brushes tab), applied to both lists.
 func _grid_list_setup(list: ItemList) -> void:
+	# No keyboard focus: a focused ItemList runs Godot's incremental search
+	# (typing a letter jumps to the first item starting with it), which
+	# hijacks the keyboard right after clicking a texture or a brush.
+	list.focus_mode = Control.FOCUS_NONE
 	# Opt out of the Unofficial Patch's UIRescaler thumbnail pass: it scales
 	# fixed_icon_size without the column width, which overlaps the grid. Our
 	# own "Library icon size" slider covers big screens instead.
@@ -10929,6 +11368,7 @@ func _ensure_picker() -> void:
 	content.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	root.add_child(content)
 	_pack_list = ItemList.new()
+	_pack_list.focus_mode = Control.FOCUS_NONE   # no incremental key search
 	_pack_list.rect_min_size = Vector2(190, 0)
 	_pack_list.connect("item_selected", self, "_on_pack_selected")
 	content.add_child(_pack_list)
