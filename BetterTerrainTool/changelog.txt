@@ -1,5 +1,13 @@
 BETTER TERRAIN TOOL
 
+v1.1.2
+- Fixed textures sometimes not being saved where they should appear
+- Fixed gradients sometimes displaying pure white instead of their color after a reload
+- Fixed small freezes that could happen while drawing
+- Fixed applied brush quality change in some cases after undos and redos
+- Some brush qualities are now greyed out when the map is too large to use them
+- Removed pressed keys selecting another texture or brush in the list
+
 v1.1.1
 - Added Gaussian Blur and Motion Blur
 - Renamed "Coverage %" to "Adjust %"
