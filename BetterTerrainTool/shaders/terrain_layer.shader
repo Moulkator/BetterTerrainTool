@@ -532,8 +532,11 @@ void fragment() {
 		cbm = 23;
 		lgain = grp_light_gain;
 	}
+	float d_a = 1.0;
 	if (cbm > 0) {
-		vec3 d = textureLod(SCREEN_TEXTURE, SCREEN_UV, 0.0).rgb;
+		vec4 d4 = textureLod(SCREEN_TEXTURE, SCREEN_UV, 0.0);
+		vec3 d = d4.rgb;
+		d_a = d4.a;
 		vec3 sc = rgb;
 		if (cbm <= 22) {
 			rgb = blend_rgb(cbm, d, sc);
@@ -555,7 +558,11 @@ void fragment() {
 	float a = mix(c.a, 1.0, opaque);
 	float am = a * m * opacity * g_op;
 	if (cbm == 23) {
-		am = 1.0;   // the energy already carries the brush alpha (see above)
+		// The energy already carries the brush alpha (see above). A light only
+		// multiplies what is below it: over a transparent backdrop (transparent
+		// export / no terrain) there is nothing to light, so the coverage
+		// follows the backdrop's alpha instead of writing opaque black.
+		am = d_a;
 	}
 	COLOR = vec4(rgb, am);
 }

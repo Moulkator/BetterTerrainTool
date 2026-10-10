@@ -1,5 +1,9 @@
 BETTER TERRAIN TOOL
 
+v1.1.3
+- Fixed favorites button not appearing for Textures
+- Fixed transparent background issue when Light Painting was activated
+
 v1.1.2
 - Fixed textures sometimes not being saved where they should appear
 - Fixed gradients sometimes displaying pure white instead of their color after a reload
