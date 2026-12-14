@@ -1,5 +1,8 @@
 BETTER TERRAIN TOOL
 
+v1.1.5
+- Fixed a crash when switching to another layer while the Hex field of the plain colour picker had the focus
+
 v1.1.4
 - Patterns now show their own colour in the texture library and on the map, like in the Pattern Tool
 - Added "Pattern Color" in Color Settings for pattern layers: recolours the pattern like the Pattern Tool (dark lines stay dark), set to the pattern's own colour when it is picked

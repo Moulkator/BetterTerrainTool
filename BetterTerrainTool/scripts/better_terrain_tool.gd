@@ -394,6 +394,7 @@ var _plain_box: VBoxContainer = null
 var _plain_picker: ColorPicker = null
 var _plain_settle := -1.0
 var _plain_before := ""
+var _plain_pending := {}      # deferred plain-colour change (see _on_plain_picker_changed)
 # Old (pre-v3) color_blend indices -> new ones.
 const CB_MIGRATE = [0, 2, 7, 11, 9, 17, 12, 3, 18]
 const PLAIN_DEFAULTS = [
@@ -10438,15 +10439,35 @@ func _on_plain_swatch(hexc: String) -> void:
 
 # Dragging inside the picker applies live without spamming the undo history:
 # the transition is recorded once, ~0.6 s after the last change.
+# The picker also emits color_changed when its Hex field loses focus, e.g.
+# while a click on a layer row is grabbing the focus. Rebuilding the layer
+# list right there frees the row that is taking the focus and Dungeondraft
+# crashes, so the change is applied deferred, and only when it is a real one.
 func _on_plain_picker_changed(c: Color) -> void:
 	var layer = _selected_layer()
 	if layer == null:
 		return
 	var path = "color://#" + c.to_html(false)
+	if path == str(layer["tex"]):
+		return
+	var pending = _plain_pending.empty()
+	_plain_pending = {"uid": int(layer["uid"]), "level_id": _cur_level_id, "path": path}
+	if pending:
+		call_deferred("_flush_plain_color")
+
+
+func _flush_plain_color() -> void:
+	var p = _plain_pending
+	_plain_pending = {}
+	if p.empty() or int(p["level_id"]) != _cur_level_id:
+		return
+	var layer = _selected_layer()
+	if layer == null or int(layer["uid"]) != int(p["uid"]) or str(layer["tex"]) == str(p["path"]):
+		return
 	if _plain_before == "":
 		_plain_before = str(layer["tex"])
 	_plain_settle = 0.6
-	_apply_texture(path, false)
+	_apply_texture(str(p["path"]), false)
 
 
 func _tick_plain_settle(delta: float) -> void:
