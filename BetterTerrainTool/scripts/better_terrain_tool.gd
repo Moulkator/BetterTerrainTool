@@ -536,6 +536,9 @@ func shutdown() -> void:
 		_picker_win.queue_free()
 	if _preview != null and is_instance_valid(_preview):
 		_preview.queue_free()
+	if _list_ctx_menu != null and is_instance_valid(_list_ctx_menu):
+		_list_ctx_menu.queue_free()
+	_layer_clip = {}
 	if _right_panel != null and is_instance_valid(_right_panel):
 		_right_panel.queue_free()
 	if _input_listener != null and is_instance_valid(_input_listener):
@@ -4999,6 +5002,17 @@ func apply_layer_op(op: Dictionary, is_undo: bool) -> void:
 			_delete_layer_by_uid(level_id, int(op["layer"]["uid"]))
 		else:
 			_restore_layer(level_id, op["layer"])
+			var ag = _group_in_level(level_id, int(op.get("group", -1)))
+			if ag != null and not ag["members"].has(int(op["layer"]["uid"])):
+				ag["members"].append(int(op["layer"]["uid"]))
+	elif t == "swap":
+		_swap_layer(level_id, int(op["uid"]), op["before"] if is_undo else op["after"])
+	elif t == "z":
+		# Layers moved to make room for pasted ones: [[uid, before, after], ...]
+		for zc in op["changes"]:
+			var zl = _find_layer(level_id, int(zc[0]))
+			if zl != null:
+				_set_layer_z(zl, int(zc[1] if is_undo else zc[2]))
 	elif t == "group":
 		_apply_group_op(op, is_undo)
 	elif t == "remove":
@@ -5391,6 +5405,9 @@ func _check_map_resize() -> void:
 	_map_size = wx
 	var shift_px = _pending_shift_px()
 	print("[BetterTerrain] map size changed to ", wx, ", shifting masks by ", shift_px, " px")
+	for cd in _layer_clip.get("layers", []):
+		var cdr = int(cd["res"])
+		cd["mask"] = _fit_mask(cd["mask"], max(1, int(ceil(wx.x / cdr))), max(1, int(ceil(wx.y / cdr))), cdr, shift_px, Color(0, 0, 0, 1))
 	for lid in _levels.keys():
 		var entry = _levels[lid]
 		for layer in entry["layers"]:
@@ -5895,6 +5912,7 @@ func _register_tool() -> void:
 	_layer_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_layer_rows.add_constant_override("separation", 2)
 	scroll.add_child(_layer_rows)
+	scroll.connect("gui_input", self, "_on_layer_list_gui_input")
 	align.add_child(_rm(scroll))
 	# Horizontal drag strip under the list: resize it vertically.
 	var vgrab = _mk_vgrab("Drag to resize the layer list", "_on_layer_list_grab_input")
@@ -8155,6 +8173,10 @@ func _open_layer_ctx_menu(uid: int, pos: Vector2) -> void:
 	if _layer_ctx_menu != null and is_instance_valid(_layer_ctx_menu):
 		_layer_ctx_menu.queue_free()
 	_layer_ctx_menu = PopupMenu.new()
+	_layer_ctx_uid = uid
+	var ctx_n = _ctx_targets().size()
+	_layer_ctx_menu.add_item("Copy" if ctx_n < 2 else "Copy %d layers" % ctx_n, 130)
+	_add_paste_submenu(_layer_ctx_menu, layer, ctx_n)
 	_layer_ctx_menu.add_item("Duplicate", 100)
 	_layer_ctx_menu.add_item("Delete", 101)
 	var gsub = PopupMenu.new()
@@ -8188,7 +8210,6 @@ func _open_layer_ctx_menu(uid: int, pos: Vector2) -> void:
 	_layer_ctx_menu.set_item_checked(_layer_ctx_menu.get_item_index(120), _compact_rows)
 	_layer_ctx_menu.connect("id_pressed", self, "_on_layer_ctx_id")
 	_g.Editor.add_child(_layer_ctx_menu)
-	_layer_ctx_uid = uid
 	_clip_menu_uid = uid
 	_layer_ctx_menu.rect_position = pos
 	_layer_ctx_menu.popup()
@@ -8237,6 +8258,16 @@ func _on_layer_ctx_id(id: int) -> void:
 	match id:
 		120:
 			_toggle_compact_rows()
+		130:
+			_copy_layers(_ctx_targets())
+		140:
+			_paste_layers_insert(_layer_ctx_uid, true)
+		141:
+			_paste_layers_insert(_layer_ctx_uid, false)
+		142:
+			_paste_layer_replace(_ctx_targets())
+		143:
+			_paste_layers_insert(-1, true)
 		100:
 			if _sel_multi.has(_layer_ctx_uid) and _multi_selected():
 				_duplicate_selection()
@@ -8252,6 +8283,201 @@ func _on_layer_ctx_id(id: int) -> void:
 				_drop_group_membership(int(l["uid"]))
 			_refresh_layer_list()
 			_persist()
+
+
+# ── Copy / paste layers (paint and settings, also from one level to another) ──
+
+var _layer_clip := {}   # {"level": instance id (DD renumbers its level IDs), "layers": [serialized layers, lowest z first]}
+var _list_ctx_menu: PopupMenu = null
+
+
+func _add_paste_submenu(menu: PopupMenu, target: Dictionary, target_n: int) -> void:
+	var items = _layer_clip.get("layers", [])
+	if items.empty():
+		menu.add_item("Paste", 149)
+		menu.set_item_disabled(menu.get_item_index(149), true)
+		return
+	var sub = PopupMenu.new()
+	sub.name = "pastesub"
+	var tname = str(target["name"])
+	sub.add_item("Insert on top of \"%s\"" % tname, 140)
+	sub.add_item("Insert under \"%s\"" % tname, 141)
+	if items.size() == 1:
+		sub.add_item("Replace \"%s\"" % tname if target_n < 2 else "Replace the %d selected layers" % target_n, 142)
+	sub.add_item(_paste_original_label(), 143)
+	sub.connect("id_pressed", self, "_on_layer_ctx_id")
+	menu.add_child(sub)
+	menu.add_submenu_item("Paste \"%s\"" % str(items[0]["name"]) if items.size() == 1 else "Paste %d layers" % items.size(), "pastesub")
+
+
+func _paste_original_label() -> String:
+	var items = _layer_clip["layers"]
+	if items.size() == 1:
+		return "Paste at its original height (%d)" % int(items[0]["z"])
+	return "Paste at their original heights"
+
+
+# Right-click on the empty part of the list (the only way in on a level that
+# has no terrain layer yet).
+func _on_layer_list_gui_input(event) -> void:
+	if not (event is InputEventMouseButton and event.button_index == BUTTON_RIGHT and event.pressed):
+		return
+	if _cur_entry() == null:
+		return
+	if _list_ctx_menu != null and is_instance_valid(_list_ctx_menu):
+		_list_ctx_menu.queue_free()
+	_list_ctx_menu = PopupMenu.new()
+	if _layer_clip.get("layers", []).empty():
+		_list_ctx_menu.add_item("Paste", 143)
+		_list_ctx_menu.set_item_disabled(0, true)
+	else:
+		_list_ctx_menu.add_item(_paste_original_label(), 143)
+	_list_ctx_menu.connect("id_pressed", self, "_on_layer_ctx_id")
+	_g.Editor.add_child(_list_ctx_menu)
+	_list_ctx_menu.rect_position = event.global_position
+	_list_ctx_menu.popup()
+
+
+func _copy_layers(targets: Array) -> void:
+	if targets.empty():
+		return
+	var sorted = targets.duplicate()
+	sorted.sort_custom(self, "_sort_by_z_asc")
+	var items := []
+	for l in sorted:
+		items.append(_serialize_layer(l))
+	_layer_clip = {"level": _cur_entry()["level"].get_instance_id(), "layers": items}
+
+
+# A fresh copy of a clipboard layer, safe to hand to _restore_layer (which
+# keeps the mask it is given). keep_single: a "Single Object" clip imposes
+# its object's z, so it only survives at the original height, same level.
+func _clip_item_copy(src: Dictionary, uid: int, z: int, keep_single: bool) -> Dictionary:
+	var d = src.duplicate()
+	d["mask"] = (src["mask"] as Image).duplicate()
+	d["gen"] = _cv(src.get("gen"))
+	d["uid"] = uid
+	d["z"] = z
+	if int(_layer_clip["level"]) != _cur_entry()["level"].get_instance_id():
+		keep_single = false
+		d["clip_z"] = null
+	if int(d.get("clip", 0)) == 3 and not keep_single:
+		d["clip"] = 0
+		d["clip_z"] = null
+	if not keep_single:
+		d["clip_obj"] = null
+	return d
+
+
+func _set_layer_z(layer: Dictionary, z: int) -> void:
+	layer["z"] = z
+	if layer["node"] != null and is_instance_valid(layer["node"]):
+		layer["node"].z_index = z
+
+
+# Pastes the clipboard as new layers, on top of / under the target layer (and
+# into its group), or at the copied z when target_uid is -1. One undo entry.
+func _paste_layers_insert(target_uid: int, on_top: bool) -> void:
+	var items = _layer_clip.get("layers", [])
+	if _cur_entry() == null or items.empty():
+		return
+	var n = items.size()
+	var zs := []
+	var shifts := []
+	var guid := -1
+	if target_uid < 0:
+		for it in items:
+			zs.append(int(it["z"]))
+	else:
+		var target = _find_layer(_cur_level_id, target_uid)
+		if target == null:
+			return
+		guid = _group_uid_of(target_uid)
+		var order = _cur_layers().duplicate()
+		order.sort_custom(self, "_sort_by_z_asc")
+		var idx = order.find(target) + (1 if on_top else 0)
+		var first: int
+		if idx > 0:
+			first = int(order[idx - 1]["z"]) + 1
+		else:
+			first = int(order[0]["z"]) - n
+		for i in range(n):
+			zs.append(first + i)
+		# No room before the next layers: push them up just enough.
+		var floor_z = first + n - 1
+		for i in range(idx, order.size()):
+			var oz = int(order[i]["z"])
+			if oz > floor_z:
+				break
+			floor_z += 1
+			shifts.append([int(order[i]["uid"]), oz, floor_z])
+	var ops := []
+	if not shifts.empty():
+		for zc in shifts:
+			_set_layer_z(_find_layer(_cur_level_id, int(zc[0])), int(zc[2]))
+		ops.append({"type": "z", "level_id": _cur_level_id, "changes": shifts})
+	var group = _group_in_level(_cur_level_id, guid)
+	var uids := []
+	for i in range(n):
+		var uid = _next_uid
+		_restore_layer(_cur_level_id, _clip_item_copy(items[i], uid, zs[i], target_uid < 0))
+		var copy = _find_layer(_cur_level_id, uid)
+		if copy == null:
+			continue
+		if group != null:
+			group["members"].append(uid)
+		uids.append(uid)
+		ops.append({"type": "add", "level_id": _cur_level_id, "layer": _serialize_layer(copy), "group": guid})
+	_finish_paste(ops, uids)
+
+
+# Replaces the content (texture, paint, settings, name) of the target layers
+# with the copied one. They keep their height in the list and their group.
+func _paste_layer_replace(targets: Array) -> void:
+	var items = _layer_clip.get("layers", [])
+	if _cur_entry() == null or items.size() != 1 or targets.empty():
+		return
+	var ops := []
+	var uids := []
+	for t in targets:
+		var uid = int(t["uid"])
+		var before = _serialize_layer(t)
+		var after = _clip_item_copy(items[0], uid, int(t["z"]), false)
+		_swap_layer(_cur_level_id, uid, after)
+		uids.append(uid)
+		ops.append({"type": "swap", "level_id": _cur_level_id, "uid": uid, "before": before, "after": after})
+	_finish_paste(ops, uids)
+
+
+func _finish_paste(ops: Array, uids: Array) -> void:
+	if uids.empty():
+		return
+	_record_op({"type": "multi", "level_id": _cur_level_id, "ops": ops})
+	_sel_group = -1
+	_sel_multi = uids
+	_sel_uid = int(uids[uids.size() - 1])
+	_refresh_layer_list()
+	_sync_props()
+	_schedule_persist()
+
+
+# Rebuilds a layer in place from serialized data: same uid (so same group),
+# same rank among the layers that share its z.
+func _swap_layer(level_id: int, uid: int, d: Dictionary) -> void:
+	var entry = _levels.get(level_id)
+	var old = _find_layer(level_id, uid)
+	if entry == null or old == null:
+		return
+	var i = entry["layers"].find(old)
+	var node_i = old["node"].get_index() if old["node"] != null and is_instance_valid(old["node"]) else -1
+	_remove_layer(entry, i)
+	var nd = d.duplicate()
+	nd["mask"] = (d["mask"] as Image).duplicate()   # d stays intact for undo / redo
+	_restore_layer(level_id, nd)
+	var layer = entry["layers"].pop_back()
+	entry["layers"].insert(i, layer)
+	if node_i >= 0:
+		entry["node"].move_child(layer["node"], node_i)
 
 
 func _open_clip_menu(uid: int, pos: Vector2) -> void:
